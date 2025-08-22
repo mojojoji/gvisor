@@ -609,7 +609,23 @@ func (s *runscService) CloseIO(ctx context.Context, r *taskAPI.CloseIORequest) (
 
 // Checkpoint checkpoints the container.
 func (s *runscService) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskRequest) (*types.Empty, error) {
-	return empty, errdefs.ErrNotImplemented
+	if s.task == nil {
+		log.L.Debugf("Checkpoint error, id: %s: container not created", r.ID)
+		return nil, errdefs.ToGRPCf(errdefs.ErrFailedPrecondition, "container must be created")
+	}
+
+	opts := &runsccmd.CheckpointOpts{
+		ImagePath: r.Path,
+	}
+
+	err := s.task.Runtime().Checkpoint(ctx, r.ID, opts)
+	if err != nil {
+		log.L.Debugf("Checkpoint failed: %v", err)
+
+		return nil, err
+	}
+	log.L.Debugf("Checkpoint succeeded")
+	return empty, nil
 }
 
 // Restore restores the container.
