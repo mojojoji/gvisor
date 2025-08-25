@@ -51,7 +51,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cleanup"
-	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions/v14"
+	v14 "gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions/v14"
 
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
@@ -324,11 +324,16 @@ func (s *runscService) Create(ctx context.Context, r *taskAPI.CreateTaskRequest)
 	// Convert from types.Mount to proc.Mount.
 	var mounts []proc.Mount
 	for _, m := range r.Rootfs {
+		// options := m.Options
+		options, err := s.overrideRootMountOptionsForOverlayNone(m.Options)
+		if err != nil {
+			return nil, err
+		}
 		mounts = append(mounts, proc.Mount{
 			Type:    m.Type,
 			Source:  m.Source,
 			Target:  m.Target,
-			Options: m.Options,
+			Options: options,
 		})
 	}
 
@@ -924,6 +929,7 @@ func newInit(path, workDir, namespace string, platform stdio.Platform, r *proc.C
 		return nil, fmt.Errorf("update volume annotations: %w", err)
 	}
 	updated = setPodCgroup(spec) || updated
+	updated = removeOverlayRootfsMount(spec) || updated
 
 	if updated {
 		if err := utils.WriteSpec(r.Bundle, spec); err != nil {
@@ -988,4 +994,88 @@ func setPodCgroup(spec *specs.Spec) bool {
 		}
 	}
 	return false
+}
+
+// overrideRootMountOptionsForOverlayNone modifies mount options to use custom overlay directories
+// when overlay none option is set.
+func (s *runscService) overrideRootMountOptionsForOverlayNone(options []string) ([]string, error) {
+	log.L.Debugf("Overriding root mount options for overlay none")
+	spec, err := utils.ReadSpec(s.bundle)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read spec: %w", err)
+	}
+	const rootfsOverlayAnnotationKey = "dev.gvisor.spec.rootfs.overlay"
+	isOverlay2None := spec.Annotations[rootfsOverlayAnnotationKey] == ""
+
+	if !isOverlay2None {
+		return options, nil
+	}
+
+	mountPathToUseForOverlay, err := getPersistentRootFSMountPath(spec)
+	if err != nil {
+		return options, nil
+	}
+	mountPathInHost := ""
+	for _, m := range spec.Mounts {
+		if m.Destination == mountPathToUseForOverlay {
+			mountPathInHost = m.Source
+			break
+		}
+	}
+
+	if mountPathInHost == "" {
+		log.L.Debugf("No mount found for %s, not overriding overlay none options", mountPathToUseForOverlay)
+		return options, nil
+	}
+
+	log.L.Debugf("Using mount path %s for overlay none", mountPathInHost)
+
+	modifiedOptions := make([]string, len(options))
+	for i, opt := range options {
+		if strings.HasPrefix(opt, "upperdir=") {
+			upperDirPath := mountPathInHost + "/upperdir"
+			if err := os.MkdirAll(upperDirPath, 0755); err != nil {
+				return nil, fmt.Errorf("failed to create upperdir %s: %w", upperDirPath, err)
+			}
+			modifiedOptions[i] = "upperdir=" + upperDirPath
+		} else if strings.HasPrefix(opt, "workdir=") {
+			workDirPath := mountPathInHost + "/workdir"
+			if err := os.MkdirAll(workDirPath, 0755); err != nil {
+				return nil, fmt.Errorf("failed to create workdir %s: %w", workDirPath, err)
+			}
+			modifiedOptions[i] = "workdir=" + workDirPath
+		} else {
+			modifiedOptions[i] = opt
+		}
+	}
+	return modifiedOptions, nil
+}
+
+func removeOverlayRootfsMount(spec *specs.Spec) bool {
+	var updated bool
+	var mounts []specs.Mount
+	mountPathToUseForOverlay, err := getPersistentRootFSMountPath(spec)
+	if err != nil {
+		return false
+	}
+	for _, m := range spec.Mounts {
+		if m.Destination == mountPathToUseForOverlay {
+			updated = true
+			continue
+		}
+		mounts = append(mounts, m)
+	}
+	if updated {
+		spec.Mounts = mounts
+	}
+	return updated
+}
+
+func getPersistentRootFSMountPath(spec *specs.Spec) (string, error) {
+	const persistentRootFSMountPathAnnotationKey = "dev.gvisor.persistent-rootfs.mount-path"
+	path := spec.Annotations[persistentRootFSMountPathAnnotationKey]
+	if path == "" {
+		return "", fmt.Errorf("persistent rootfs mount path annotation not found")
+	}
+	return path, nil
 }
